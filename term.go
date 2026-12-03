@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -53,12 +55,36 @@ func (t *Term) Line() {
 	tcset(&r)
 }
 
+// Secret is Line without showing what is typed, for passwords. A screen
+// reader then has nothing to read back.
+func (t *Term) Secret() {
+	r := t.orig
+	r.Lflag |= syscall.ICANON
+	r.Lflag &^= syscall.ISIG | syscall.ECHO
+	tcset(&r)
+}
+
 func (t *Term) Restore() { tcset(&t.orig) }
 
-// readInput sends each chunk read from the terminal. An empty chunk means
-// end of input.
+// escWait is how long to wait for the rest of a key that arrived cut in two.
+const escWait = 50 * time.Millisecond
+
+// inputReady waits up to d for more input on the terminal.
+func inputReady(d time.Duration) bool {
+	var fds syscall.FdSet
+	fds.Bits[0] = 1 << stdinFd
+	tv := syscall.NsecToTimeval(d.Nanoseconds())
+	n, err := syscall.Select(stdinFd+1, &fds, nil, nil, &tv)
+	return err == nil && n > 0
+}
+
+// readInput sends each chunk read from the terminal. An empty chunk is an
+// empty read, which is what Ctrl+D gives at a typed question. A nil chunk
+// means the terminal has gone.
 func readInput(ch chan<- []byte) {
 	buf := make([]byte, 4096)
+	empty := 0
+	var held []byte
 	for {
 		n, err := syscall.Read(stdinFd, buf)
 		if err == syscall.EINTR {
@@ -68,10 +94,56 @@ func readInput(ch chan<- []byte) {
 			ch <- nil
 			return
 		}
-		c := make([]byte, n)
-		copy(c, buf[:n])
+		if n == 0 {
+			// One empty read is Ctrl+D. A closed terminal gives them
+			// without end, so several in a row mean it has gone.
+			if empty++; empty >= 3 {
+				ch <- nil
+				return
+			}
+			ch <- []byte{}
+			continue
+		}
+		empty = 0
+		c := append(held, buf[:n]...)
+		held = nil
+		// An arrow or function key is several bytes. Over a slow link they
+		// can arrive in two reads; without waiting, the first part would be
+		// taken for Escape and the rest for other keys.
+		if incompleteEscape(c) && inputReady(escWait) {
+			held = c
+			continue
+		}
 		ch <- c
 	}
+}
+
+// incompleteEscape reports whether b ends part-way through a key's escape
+// sequence, so the rest may still be on its way.
+func incompleteEscape(b []byte) bool {
+	i := bytes.LastIndexByte(b, 0x1b)
+	if i < 0 {
+		return false
+	}
+	rest := b[i+1:]
+	switch {
+	case len(rest) == 0:
+		return true // Escape alone, or the start of a longer key.
+	case rest[0] == 'O':
+		return len(rest) == 1
+	case rest[0] != '[':
+		return false
+	}
+	rest = rest[1:]
+	if len(rest) > 0 && rest[0] == '[' {
+		return len(rest) == 1 // Linux console F1 to F5: one more letter follows.
+	}
+	for _, c := range rest {
+		if c < 0x30 || c > 0x3f {
+			return false // The final letter is here.
+		}
+	}
+	return true
 }
 
 var csiFinal = map[byte]string{'A': "up", 'B': "down", 'C': "right", 'D': "left",

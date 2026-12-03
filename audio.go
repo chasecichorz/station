@@ -347,20 +347,24 @@ type Sink struct {
 // and send for TeamTalk. The send mix has no TeamTalk audio in it, which is
 // what stops callers hearing themselves come back.
 type Mixer struct {
-	mu      sync.Mutex
-	voices  []*Voice
-	Events  chan Event
-	Notice  chan string
-	sinks   map[*Sink]struct{}
-	mic     *micInput
-	airOut  atomic.Pointer[pipeOut]
-	cueOut  atomic.Pointer[pipeOut]
-	cueCh   chan []byte
-	ttIn    *micInput
-	ttOut   atomic.Pointer[pipeOut]
-	ttCh    chan []byte
-	stop    chan struct{}
-	stopped chan struct{}
+	mu     sync.Mutex
+	voices []*Voice
+	Events chan Event
+	Notice chan string
+	sinks  map[*Sink]struct{}
+	mic    *micInput
+	airOut atomic.Pointer[pipeOut]
+	cueOut atomic.Pointer[pipeOut]
+	cueCh  chan []byte
+	airCh  chan []byte
+	// airStalled is set while the air output is not taking sound. Only the
+	// audio loop touches it.
+	airStalled bool
+	ttIn       *micInput
+	ttOut      atomic.Pointer[pipeOut]
+	ttCh       chan []byte
+	stop       chan struct{}
+	stopped    chan struct{}
 
 	micGain, micTarget float32
 	airGain, airTarget float32
@@ -379,7 +383,8 @@ func NewMixer() *Mixer {
 	return &Mixer{
 		Events: make(chan Event, 256), Notice: make(chan string, 16),
 		sinks: map[*Sink]struct{}{}, cueCh: make(chan []byte, 16), ttCh: make(chan []byte, 16),
-		stop: make(chan struct{}), stopped: make(chan struct{}),
+		airCh: make(chan []byte, 1),
+		stop:  make(chan struct{}), stopped: make(chan struct{}),
 		airGain: 1, airTarget: 1, Duck: 0.25,
 		air: make([]float32, BlockSamples), cue: make([]float32, BlockSamples),
 		tmp: make([]float32, BlockSamples), monitor: make([]float32, BlockSamples),
@@ -556,10 +561,16 @@ func toBytes(s []float32) []byte {
 	return b
 }
 
+// airStallAfter is how long the air output may refuse sound before the audio
+// loop stops waiting for it.
+const airStallAfter = 500 * time.Millisecond
+
 // Run is the audio loop. The sound card sets the pace; if there is no sound
-// card output, a timer does, so streams keep running.
+// card output, or it has stopped taking sound, a timer does, so the stream
+// and recordings keep running.
 func (m *Mixer) Run() {
 	defer close(m.stopped)
+	go m.writer(m.airCh, &m.airOut, "Air output")
 	go m.writer(m.cueCh, &m.cueOut, "Cue output")
 	go m.writer(m.ttCh, &m.ttOut, "TeamTalk send")
 	blockDur := time.Second * BlockFrames / Rate
@@ -596,13 +607,7 @@ func (m *Mixer) Run() {
 			}
 		}
 
-		if out := m.airOut.Load(); out != nil {
-			if _, err := out.w.Write(toBytes(m.monitor)); err != nil {
-				if m.airOut.CompareAndSwap(out, nil) {
-					m.notice("Air output lost. Retrying.")
-				}
-				out.Close()
-			}
+		if m.airOut.Load() != nil && m.sendAir(toBytes(m.monitor)) {
 			next = time.Now()
 			continue
 		}
@@ -613,6 +618,36 @@ func (m *Mixer) Run() {
 		} else if d > 0 {
 			time.Sleep(d)
 		}
+	}
+}
+
+// sendAir hands one block to the air output's writer. Normally it waits for
+// the sound card, which is what sets the pace. If the card takes nothing for
+// airStallAfter (a hung Bluetooth or USB device, for example), it stops
+// waiting and reports false, so the caller keeps time by the clock and
+// listeners do not get silence because the local speakers failed.
+func (m *Mixer) sendAir(b []byte) bool {
+	if m.airStalled {
+		select {
+		case m.airCh <- b:
+			m.airStalled = false
+			m.notice("Air output is taking sound again.")
+			return true
+		default:
+			return false
+		}
+	}
+	t := time.NewTimer(airStallAfter)
+	defer t.Stop()
+	select {
+	case m.airCh <- b:
+		return true
+	case <-m.stop:
+		return false
+	case <-t.C:
+		m.airStalled = true
+		m.notice("Air output has stopped taking sound. The stream and recordings carry on.")
+		return false
 	}
 }
 
@@ -805,11 +840,34 @@ func (m *Mixer) CountBus(bus Bus) int {
 	return n
 }
 
+// MicDead reports whether the microphone was opened but its capture has
+// stopped, for example because it was unplugged.
+func (m *Mixer) MicDead() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.mic != nil && m.mic.dead.Load()
+}
+
+// DropMic closes the microphone at once and lets the music come back up.
+func (m *Mixer) DropMic() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mic != nil {
+		m.mic.Close()
+		m.mic = nil
+	}
+	m.micTarget, m.micGain = 0, 0
+}
+
 // SetMic opens or closes the microphone, ducking the music while it is open.
 func (m *Mixer) SetMic(open bool, device string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if open {
+		if m.mic != nil && m.mic.dead.Load() {
+			m.mic.Close()
+			m.mic = nil
+		}
 		if m.mic == nil {
 			mic, err := openMic(device, "Mic")
 			if err != nil {

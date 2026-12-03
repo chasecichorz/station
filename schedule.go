@@ -21,6 +21,10 @@ type Rule struct {
 	Minute int
 	Action string
 	Arg    string
+	Line   string // The line as written, to recognise the rule after an edit.
+
+	// lastDue is the time this rule last came due and was dealt with.
+	lastDue time.Time
 }
 
 var ruleRe = regexp.MustCompile(`^(\S+)\s+(\S+)\s+(\S+)\s*(.*)$`)
@@ -33,7 +37,7 @@ func parseRule(line string) (*Rule, error) {
 	if m == nil {
 		return nil, fmt.Errorf("expected when, time, action")
 	}
-	r := &Rule{Action: strings.ToLower(m[3]), Arg: strings.TrimSpace(m[4])}
+	r := &Rule{Action: strings.ToLower(m[3]), Arg: strings.TrimSpace(m[4]), Line: line}
 	when := strings.ToLower(m[1])
 	switch when {
 	case "hourly":
@@ -114,6 +118,49 @@ func (r *Rule) Matches(t time.Time) bool {
 		return false
 	}
 	return r.Days == nil || r.Days[t.Weekday()]
+}
+
+// LastDue finds the latest moment, later than after and no later than upto,
+// at which this rule comes due. Looking at the whole stretch since the last
+// check, not only at the current minute, is what stops a rule being skipped
+// when the clock is put forward or the program was busy.
+//
+// On the night summer time starts, a time that does not exist (02:30) comes
+// due at the moment the clock would have shown it (03:30). On the night it
+// ends, a time that happens twice (01:30) comes due once.
+func (r *Rule) LastDue(after, upto time.Time) (time.Time, bool) {
+	if !upto.After(after) {
+		return time.Time{}, false
+	}
+	if r.Hourly {
+		// Nothing older than a day matters, and it bounds the search.
+		if floor := upto.Add(-25 * time.Hour); after.Before(floor) {
+			after = floor
+		}
+		for t := upto.Truncate(time.Minute); t.After(after); t = t.Add(-time.Minute) {
+			if t.Minute() == r.Minute {
+				return t, true
+			}
+		}
+		return time.Time{}, false
+	}
+	y, m, d := upto.Date()
+	for back := 0; back <= 8; back++ {
+		c := time.Date(y, m, d-back, r.Hour, r.Minute, 0, 0, upto.Location())
+		if !c.After(after) {
+			return time.Time{}, false
+		}
+		if c.After(upto) {
+			continue
+		}
+		// The day of the week is that of the calendar day asked for, even
+		// if the clock change moved the moment itself.
+		day := time.Date(y, m, d-back, 12, 0, 0, 0, upto.Location()).Weekday()
+		if r.Days == nil || r.Days[day] {
+			return c, true
+		}
+	}
+	return time.Time{}, false
 }
 
 func cartIndex(k string) (int, bool) {

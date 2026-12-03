@@ -40,7 +40,16 @@ Its Streamers page shows the server, DJ port and mount point.
 In Station's Options tab, enter those as Stream server, Stream port and Stream mount point,
 and the streamer's username and password as Stream user and Stream password.
 Leave Stream format on mp3, because song titles only reach listeners with mp3.
-Press e to go live. Press e again to hand back to AzuraCast's automation.
+Press e to go live. Station says "Connecting the stream", and then "Stream running"
+once the server has really accepted it. Until you hear "Stream running" you are not
+on the stream. After 20 seconds without it, Station tells you it is still trying.
+Press w at any time: it says "streaming" or "stream not connected yet".
+Press e again to hand back to AzuraCast's automation.
+If the server refuses the username or password, the stream stops and says so.
+For other trouble it keeps retrying, after 5 seconds, then 10, 20, 40 and every 60,
+and tells you once when it drops and once a minute while it stays down.
+"Encrypted stream connection" in Options sends the stream and password over HTTPS.
+Only turn it on if your server offers HTTPS on the stream port.
 Each song's artist and title are sent as it starts. Between songs,
 the "Title between songs" option is sent instead. Carts do not change the title.
 
@@ -50,6 +59,17 @@ Ogg Vorbis and AAC. Turn on as many as you like and each makes its own file.
 With "Record whenever the stream is on", recording starts when you press e.
 Files are written as the show happens, so a crash loses only the last moments.
 If the recorder stops mid-show, a new file starts within a few seconds and you are alerted.
+If the disk is full, recording stops and says so, since trying again cannot help.
+
+IF SOMETHING GOES WRONG ON AIR
+If the microphone stops working while open (unplugged, for example), Station tries
+it once more. If it is still gone, Station closes it, brings the music back up and
+tells you. Press m to open it again once it is plugged in.
+If your local speakers or headphones stop taking sound, the stream and recordings
+carry on, and Station tells you.
+A track whose length Station could not read plays to its end before the next starts.
+If the music drive is not connected when Station starts, the playlist is kept, with
+those tracks marked "length not known" until the drive is back.
 
 WHAT LISTENERS HEAR
 The stream and recordings carry music, carts and the microphone.
