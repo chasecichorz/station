@@ -82,9 +82,27 @@ func (l *Library) save() error {
 	return writeAtomic(filepath.Join(l.dir, "library.json"), b)
 }
 
-func writeAtomic(path string, b []byte) error {
+func writeAtomic(path string, b []byte) error { return writeAtomicMode(path, b, 0o644) }
+
+// writeAtomicMode replaces a file in one step: the new contents are written
+// beside it, pushed to the disk, then moved into place. A crash or power cut
+// leaves either the old file or the new one, never half of one.
+func writeAtomicMode(path string, b []byte, mode os.FileMode) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	os.Remove(tmp) // An old one could have looser permissions.
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -167,17 +185,31 @@ func Probe(path string) (*Track, error) {
 		Duration: d, Size: st.Size(), MTime: st.ModTime().Unix()}, nil
 }
 
+// under reports whether path is inside dir.
+func under(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 // Scan walks the folders, keeping cached entries for unchanged files and
 // forgetting files that are gone.
-func (l *Library) Scan(dirs []string) (found, failed int) {
+//
+// A folder that is missing, or has no music in it at all, is most likely a
+// drive that is not connected: an empty mount point looks just like that. Its
+// tracks are kept as they were, and the folder is returned in absent.
+func (l *Library) Scan(dirs []string) (found, failed int, absent []string) {
 	var paths []string
 	for _, d := range dirs {
+		n := len(paths)
 		filepath.WalkDir(d, func(p string, e os.DirEntry, err error) error {
 			if err == nil && !e.IsDir() && audioExt[strings.ToLower(filepath.Ext(p))] {
 				paths = append(paths, p)
 			}
 			return nil
 		})
+		if len(paths) == n {
+			absent = append(absent, d)
+		}
 	}
 	results := make(map[string]*Track, len(paths))
 	var mu sync.Mutex
@@ -209,10 +241,23 @@ func (l *Library) Scan(dirs []string) (found, failed int) {
 	close(work)
 	wg.Wait()
 	l.mu.Lock()
+	kept := false
+	for p, t := range l.tracks {
+		for _, d := range absent {
+			if under(p, d) {
+				results[p] = t
+				kept = true
+				break
+			}
+		}
+	}
 	l.tracks = results
 	l.mu.Unlock()
+	if !kept {
+		absent = nil // Nothing was known there anyway: no need to mention it.
+	}
 	l.save()
-	return len(results), failed
+	return len(results), failed, absent
 }
 
 // Search matches every word of the query against artist, title, album and
@@ -245,13 +290,32 @@ next:
 // Resolve turns paths into tracks in order, using the library when possible.
 // Paths that cannot be read are counted in missing.
 func (l *Library) Resolve(paths []string) (tracks []*Track, missing int) {
+	for _, t := range l.ResolveEach(paths) {
+		if t != nil {
+			tracks = append(tracks, t)
+		} else {
+			missing++
+		}
+	}
+	return tracks, missing
+}
+
+// ResolveEach is Resolve keeping each path's place: the result has one entry
+// for every path, nil where the file cannot be read.
+//
+// What the library remembers is used as long as the file has not changed. A
+// file replaced since the last scan is read again, so its length is right.
+func (l *Library) ResolveEach(paths []string) []*Track {
 	res := make([]*Track, len(paths))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
 	for i, p := range paths {
 		if t := l.Get(p); t != nil {
-			res[i] = t
-			continue
+			st, err := os.Stat(p)
+			if err != nil || (t.Size == st.Size() && t.MTime == st.ModTime().Unix()) {
+				res[i] = t
+				continue
+			}
 		}
 		wg.Add(1)
 		sem <- struct{}{}
@@ -262,14 +326,7 @@ func (l *Library) Resolve(paths []string) (tracks []*Track, missing int) {
 		}()
 	}
 	wg.Wait()
-	for _, t := range res {
-		if t != nil {
-			tracks = append(tracks, t)
-		} else {
-			missing++
-		}
-	}
-	return tracks, missing
+	return res
 }
 
 // ReadM3U lists the files in a playlist. Relative paths are taken from the

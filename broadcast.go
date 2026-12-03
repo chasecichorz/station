@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"net/http"
 	"net/url"
 	"os"
@@ -29,7 +30,12 @@ func (a *App) toggleStream() {
 		a.say("Stopping the stream.")
 		go func() {
 			e.Stop()
-			a.post <- func() { a.say("Stream stopped.") }
+			a.post <- func() {
+				if a.stream == nil {
+					os.Remove(a.streamHeadersPath())
+				}
+				a.say("Stream stopped.")
+			}
 		}()
 		if a.recAuto {
 			a.recAuto = false
@@ -41,6 +47,11 @@ func (a *App) toggleStream() {
 		a.say("No stream password is set. Press o and fill in the stream settings first.")
 		return
 	}
+	// Everything the encoder needs is worked out here, because it runs
+	// beside the main loop and must not read the settings itself.
+	headersPath, withLogin, plain, ice := a.streamHeadersPath(), a.streamURL(true), a.streamURL(false), a.iceHeaders()
+	headers := streamHeaders(a.cfg.Str("stream_user"), a.cfg.Str("stream_password"), ice)
+	a.streamAuthInURL.Store(false)
 	// Plain HTTP PUT, because ffmpeg's icecast mode refuses the single-slash
 	// mount point that AzuraCast uses by default. Liquidsoap and Icecast both
 	// accept this exact request.
@@ -54,12 +65,74 @@ func (a *App) toggleStream() {
 		args = append(args, "-c:a", "libmp3lame", "-b:a", br, "-id3v2_version", "0", "-write_xing", "0", "-f", "mp3")
 	}
 	args = append(args, "-method", "PUT", "-auth_type", "basic", "-chunked_post", "0", "-send_expect_100", "1",
-		"-content_type", ctype, "-headers", "Ice-Name: "+a.cfg.Str("stream_name")+"\r\nIce-Public: 0\r\n", a.streamURL())
-	a.stream = StartEncoder(a.mix, "Stream", func() []string { return args }, true, a.cfg.Str("stream_password"), a.notifyPost)
-	a.say("Connecting the stream.")
+		"-content_type", ctype)
+	e := &Encoder{Name: "Stream", Retry: true, Secret: a.cfg.Str("stream_password"), Notify: a.notifyPost,
+		SlowAfter: 20 * time.Second}
+	// The password normally travels in a private file that ffmpeg reads, so
+	// it is not on ffmpeg's command line where other programs on this
+	// computer could see it. streamAuthInURL is the older way, kept as a
+	// fallback.
+	e.ArgsFn = func() []string {
+		// Written fresh for each attempt. If it cannot be written, the
+		// password has to go the older way.
+		if !a.streamAuthInURL.Load() && writeAtomicMode(headersPath, []byte(headers), 0o600) != nil {
+			a.streamAuthInURL.Store(true)
+		}
+		if a.streamAuthInURL.Load() {
+			return append(slices.Clone(args), "-headers", ice, withLogin)
+		}
+		return append(slices.Clone(args), "-/headers", headersPath, plain)
+	}
+	// Sending the login from the file is new. If the very first attempt
+	// fails for any reason, the next one goes the older, proven way at once,
+	// so a server that does not take to the new way still gets on the air.
+	e.Fallback = func() bool { return a.streamAuthInURL.CompareAndSwap(false, true) }
+	e.GaveUp = func() {
+		a.post <- func() {
+			if a.stream == e {
+				a.stream = nil
+				os.Remove(a.streamHeadersPath())
+			}
+		}
+	}
+	a.streamDropped, a.streamLossy = 0, false
+	a.stream = StartEncoder(a.mix, e)
+	a.say("Connecting the stream. You are not on the stream until you hear Stream running.")
 	if a.cfg.Bool("rec_auto") && len(a.recorders) == 0 && a.startRecording() {
 		a.recAuto = true
 	}
+}
+
+func (a *App) streamScheme() string {
+	return onOff(a.cfg.Bool("stream_https"), "https", "http")
+}
+
+func (a *App) iceHeaders() string {
+	return "Ice-Name: " + headerSafe(a.cfg.Str("stream_name")) + "\r\nIce-Public: 0\r\n"
+}
+
+// headerSafe keeps a setting from breaking out of its header line.
+func headerSafe(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func (a *App) streamHeadersPath() string { return filepath.Join(a.dir, "stream-headers.private") }
+
+// streamHeaders is what ffmpeg sends with the stream request, login included.
+func streamHeaders(user, password, ice string) string {
+	login := base64.StdEncoding.EncodeToString([]byte(user + ":" + password))
+	return "Authorization: Basic " + login + "\r\n" + ice
+}
+
+// writeStreamHeaders puts the stream login in a file only the owner can read.
+func (a *App) writeStreamHeaders() error {
+	h := streamHeaders(a.cfg.Str("stream_user"), a.cfg.Str("stream_password"), a.iceHeaders())
+	return writeAtomicMode(a.streamHeadersPath(), []byte(h), 0o600)
 }
 
 func (a *App) sendTrackTitle(t *Track) {
@@ -94,7 +167,7 @@ func (a *App) sendTitle(artist, title, song string) {
 	if title != "" {
 		q.Set("title", title)
 	}
-	u := "http://" + a.cfg.Str("stream_host") + ":" + a.cfg.Str("stream_port") + "/admin/metadata?" + q.Encode()
+	u := a.streamScheme() + "://" + a.cfg.Str("stream_host") + ":" + a.cfg.Str("stream_port") + "/admin/metadata?" + q.Encode()
 	user, pass := a.cfg.Str("stream_user"), a.cfg.Str("stream_password")
 	seq := a.titleSeq.Add(1)
 	go func() {
@@ -180,7 +253,8 @@ func (a *App) toggleRecord() {
 
 // startRecording starts one file per chosen format, all sharing a name. If an
 // encoder dies mid-show it restarts on a new file, so the show carries on
-// being preserved.
+// being preserved. A full disk stops it instead, since trying again cannot
+// help and would only leave a trail of empty files.
 func (a *App) startRecording() bool {
 	dir := expandHome(a.cfg.Str("record_dir"))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -199,7 +273,7 @@ func (a *App) startRecording() bool {
 			return append(out, path)
 		}
 		name := strings.ToUpper(f.Key)
-		a.recorders = append(a.recorders, StartEncoder(a.mix, name+" recording", args, true, "", a.notifyPost))
+		a.recorders = append(a.recorders, a.startRecorder(name+" recording", args))
 		names = append(names, name)
 	}
 	if len(names) == 0 {
@@ -209,6 +283,19 @@ func (a *App) startRecording() bool {
 	a.recDropped = 0
 	a.say("Recording %s to %s.", strings.Join(names, " and "), dir)
 	return true
+}
+
+func (a *App) startRecorder(name string, args func() []string) *Encoder {
+	e := &Encoder{Name: name, ArgsFn: args, Retry: true, Notify: a.notifyPost, File: true}
+	e.GaveUp = func() {
+		a.post <- func() {
+			a.recorders = slices.DeleteFunc(a.recorders, func(r *Encoder) bool { return r == e })
+			if len(a.recorders) == 0 {
+				a.recAuto = false
+			}
+		}
+	}
+	return StartEncoder(a.mix, e)
 }
 
 func (a *App) stopRecording() {
@@ -230,6 +317,34 @@ func (a *App) stopRecording() {
 		wg.Wait()
 		a.post <- func() { a.say("Recording saved.") }
 	}()
+}
+
+// checkStream warns, once for each outage, when the stream is connected but
+// not taking the programme: the network has stalled and listeners are
+// missing audio.
+func (a *App) checkStream(now time.Time) {
+	if a.stream == nil {
+		return
+	}
+	total := a.stream.sink.Dropped.Load()
+	losing := total > a.streamDropped
+	a.streamDropped = total
+	if !a.stream.Running() {
+		// Not connected: the encoder itself reports that.
+		a.streamLossy = false
+		return
+	}
+	switch {
+	case losing && !a.streamLossy:
+		a.streamLossy = true
+		a.streamLossAt = now
+		a.alert("The stream is losing audio. The network may have stalled. Listeners are missing sound.")
+	case losing:
+		a.streamLossAt = now
+	case a.streamLossy && now.Sub(a.streamLossAt) >= 10*time.Second:
+		a.streamLossy = false
+		a.say("The stream is carrying audio again.")
+	}
 }
 
 // checkRecorders warns if the disk has fallen behind and audio was lost.

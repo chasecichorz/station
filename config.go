@@ -59,6 +59,7 @@ func settingsSchema() []Setting {
 		{"stream_mount", "Stream mount point", "For AzuraCast, the DJ mount point shown on its Streamers page, usually a single slash.", "/stream", KText},
 		{"stream_user", "Stream user", "For AzuraCast, your streamer username.", "source", KText},
 		{"stream_password", "Stream password", "For AzuraCast, your streamer password.", "", KSecret},
+		{"stream_https", "Encrypted stream connection", "Sends the stream and its password over HTTPS. Only turn on if your server offers HTTPS on the stream port.", "false", KBool},
 		{"stream_format", "Stream format", "Mp3 or opus. Enter changes it. Song titles only reach listeners with mp3.", "mp3", KChoice},
 		{"stream_bitrate", "Stream bitrate", "Kilobits per second.", "128", KNumber},
 		{"stream_name", "Station name", "Sent to listeners' players.", "Station", KText},
@@ -102,14 +103,15 @@ func LoadConfig(dir string) (*Config, error) {
 }
 
 // Save writes the settings file, readable by the owner only since it can
-// hold the stream password.
+// hold the stream password. It is replaced in one step, so a crash while
+// saving cannot leave half a file and lose the settings.
 func (c *Config) Save() error {
 	var b strings.Builder
 	b.WriteString("# Station settings. You can also change these inside the program with the o key.\n")
 	for _, s := range c.schema {
 		fmt.Fprintf(&b, "\n# %s\n%s = %s\n", s.Help, s.Key, c.values[s.Key])
 	}
-	return os.WriteFile(c.path, []byte(b.String()), 0o600)
+	return writeAtomicMode(c.path, []byte(b.String()), 0o600)
 }
 
 func (c *Config) Str(k string) string { return c.values[k] }

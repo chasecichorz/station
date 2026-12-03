@@ -76,6 +76,7 @@ type App struct {
 	micOpen    bool
 	micSince   time.Time
 	micWarned  time.Time
+	micRetried time.Time // When a stopped microphone was last reopened.
 
 	view, plView, libView, cartView, helpView, logView, optView *View
 	results                                                     []*Track
@@ -109,6 +110,17 @@ type App struct {
 	titleSeq    atomic.Int64
 	titleFailed bool
 
+	// The stream encoder's goroutine reads streamAuthInURL.
+	streamAuthInURL atomic.Bool
+	streamDropped   int64
+	streamLossy     bool
+	streamLossAt    time.Time
+
+	airRetry, cueRetry, ttRetry retrier
+	ttFixing                    bool
+	noticeAt                    map[string]time.Time
+	saveFailed, logFailed       bool
+
 	everPlayed   bool
 	deadSince    time.Time
 	deadWarned   time.Time
@@ -117,6 +129,7 @@ type App struct {
 	stateDirty   bool
 	stateSaved   time.Time
 	lastMinute   string
+	schedLast    time.Time
 	scheduleText string
 	rules        []*Rule
 	retryAt      time.Time
@@ -251,6 +264,14 @@ func (a *App) ask(question string, done func(string)) {
 	a.scr.PromptLine(question)
 }
 
+// askSecret is ask for passwords: what is typed is not shown, so a screen
+// reader does not read it out, perhaps next to an open microphone.
+func (a *App) askSecret(question string, done func(string)) {
+	a.prompt = &prompt{done: done}
+	a.term.Secret()
+	a.scr.PromptLine(question)
+}
+
 func (a *App) finishPrompt(line string) {
 	done := a.prompt.done
 	a.prompt = nil
@@ -259,7 +280,17 @@ func (a *App) finishPrompt(line string) {
 	done(strings.TrimSpace(line))
 }
 
+// onInput takes what readInput sent. nil means the terminal has gone, which
+// quits. An empty chunk is Ctrl+D at a typed question: it cancels the
+// question, and anywhere else it is ignored, so it can never end a broadcast.
 func (a *App) onInput(b []byte) {
+	if b == nil {
+		if a.prompt != nil {
+			a.finishPrompt("")
+		}
+		a.quit = true
+		return
+	}
 	if a.prompt != nil {
 		if len(b) == 0 {
 			a.finishPrompt("")
@@ -272,7 +303,6 @@ func (a *App) onInput(b []byte) {
 		return
 	}
 	if len(b) == 0 {
-		a.quit = true
 		return
 	}
 	for _, k := range decodeKeys(b) {
@@ -311,7 +341,7 @@ func (a *App) Run() {
 		case e := <-a.mix.Events:
 			a.onEvent(e)
 		case s := <-a.mix.Notice:
-			a.alert("%s", s)
+			a.onNotice(s, time.Now())
 		case now := <-tick.C:
 			a.tick(now)
 		}
@@ -320,11 +350,26 @@ func (a *App) Run() {
 	a.shutdown()
 }
 
+// onNotice passes on a message from the audio loop. The same message is not
+// repeated within a minute, so a device that keeps failing does not fill the
+// operator's ears.
+func (a *App) onNotice(s string, now time.Time) {
+	if a.noticeAt == nil {
+		a.noticeAt = map[string]time.Time{}
+	}
+	if last, ok := a.noticeAt[s]; ok && now.Sub(last) < remindEvery {
+		return
+	}
+	a.noticeAt[s] = now
+	a.alert("%s", s)
+}
+
 func (a *App) shutdown() {
 	a.saveState()
 	if a.stream != nil {
 		a.stream.Stop()
 	}
+	os.Remove(a.streamHeadersPath())
 	for _, r := range a.recorders {
 		r.Stop()
 	}
@@ -596,7 +641,28 @@ func (a *App) play(it *Item) bool {
 	a.next = a.following(it)
 	a.everPlayed = true
 	a.stateDirty = true
+	a.learnLength(it)
 	return true
+}
+
+// learnLength reads the length and tags of a track that was restored while
+// its file could not be reached, now that it can.
+func (a *App) learnLength(it *Item) {
+	if it.Track.Duration > 0 {
+		return
+	}
+	path := it.Track.Path
+	go func() {
+		t, err := Probe(path)
+		if err != nil || t.Duration <= 0 {
+			return
+		}
+		a.post <- func() {
+			if it.Track.Path == path && it.Track.Duration <= 0 {
+				it.Track = t
+			}
+		}
+	}()
 }
 
 func (a *App) startNext() {
@@ -648,12 +714,60 @@ func (a *App) toggleMic() {
 		a.micOpen = true
 		a.micSince = time.Now()
 		a.micWarned = time.Now()
+		a.micRetried = time.Time{}
 		a.say("Microphone open.")
 		return
 	}
 	a.mix.SetMic(false, "")
 	a.micOpen = false
 	a.say("Microphone closed.")
+}
+
+// What to do about a microphone that is open but has stopped giving sound.
+type micAction int
+
+const (
+	micFine micAction = iota
+	micReopen
+	micGiveUp
+)
+
+// micRetryWindow is how soon after a reopen a second failure means the
+// microphone is really gone, not a brief hiccup.
+const micRetryWindow = 15 * time.Second
+
+// micWatch decides. The first time a microphone stops it is reopened once; if
+// it stops again soon after, it is closed so the music comes back up.
+func micWatch(dead bool, retried, now time.Time) micAction {
+	switch {
+	case !dead:
+		return micFine
+	case retried.IsZero() || now.Sub(retried) >= micRetryWindow:
+		return micReopen
+	}
+	return micGiveUp
+}
+
+// checkMic notices a microphone that has died while open: unplugged, or its
+// device gone. Without this Station would go on saying it is open, with the
+// music turned down and nobody heard.
+func (a *App) checkMic(now time.Time) {
+	if !a.micOpen {
+		return
+	}
+	switch micWatch(a.mix.MicDead(), a.micRetried, now) {
+	case micReopen:
+		a.micRetried = now
+		if err := a.mix.SetMic(true, a.cfg.Str("mic_device")); err == nil {
+			a.alert("The microphone stopped. Trying it again. You may not be heard.")
+			return
+		}
+		fallthrough
+	case micGiveUp:
+		a.mix.DropMic()
+		a.micOpen = false
+		a.alert("Microphone lost. It is closed and the music is back up. Check the microphone, then press m to open it again.")
+	}
 }
 
 func (a *App) onEvent(e Event) {
@@ -666,6 +780,7 @@ func (a *App) onEvent(e Event) {
 				a.armed, a.armedV = nil, nil
 				a.next = a.following(it)
 				a.stateDirty = true
+				a.learnLength(it)
 			}
 			a.announceStart(it)
 		}
@@ -723,17 +838,23 @@ func (a *App) writePlayLog(t *Track) {
 	os.MkdirAll(dir, 0o755)
 	now := time.Now()
 	f, err := os.OpenFile(filepath.Join(dir, now.Format("2006-01-02")+".txt"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return
+	if err == nil {
+		_, err = fmt.Fprintf(f, "%s\t%s\t%s\t%s\n", now.Format("15:04:05"), t.Name(), fmtDur(t.Duration), t.Path)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
 	}
-	defer f.Close()
-	fmt.Fprintf(f, "%s\t%s\t%s\t%s\n", now.Format("15:04:05"), t.Name(), fmtDur(t.Duration), t.Path)
+	if err != nil && !a.logFailed {
+		a.alert("The play log could not be written: %v. Is the disk full?", err)
+	}
+	a.logFailed = err != nil
 }
 
 // --- timed work ---
 
 func (a *App) tick(now time.Time) {
 	a.updateArm()
+	a.checkMic(now)
 	a.checkAlarms(now)
 	a.checkSchedule(now)
 	if a.ttLinked && !a.ttRouting && !a.ttRouteAt.After(now) {
@@ -742,37 +863,123 @@ func (a *App) tick(now time.Time) {
 	}
 	if !a.retryAt.After(now) {
 		a.retryAt = now.Add(5 * time.Second)
-		a.retryOutputs()
+		a.retryOutputs(now)
 	}
+	a.checkStream(now)
 	a.checkRecorders(now)
 	if a.stateDirty && now.Sub(a.stateSaved) > 2*time.Second {
 		a.saveState()
 	}
 }
 
-func (a *App) retryOutputs() {
-	if a.ttLinked && !a.mix.TTHealthy() {
-		if err := a.mix.OpenTT(); err != nil {
-			a.alert("TeamTalk audio could not reconnect: %v.", err)
-		}
+// retrier spaces out attempts to bring something back, and knows whether the
+// operator has already been told it is down.
+type retrier struct {
+	delay   time.Duration
+	next    time.Time
+	lastTry time.Time
+	down    bool
+}
+
+// due reports whether it is time for another attempt.
+func (r *retrier) due(now time.Time) bool { return !now.Before(r.next) }
+
+// tried records an attempt. first is true for the first one of an outage,
+// which is when the operator should be told.
+func (r *retrier) tried(now time.Time) (first bool) {
+	first = !r.down
+	r.delay = nextBackoff(r.delay)
+	r.next, r.lastTry, r.down = now.Add(r.delay), now, true
+	return first
+}
+
+// settleTime is how long something must stay up after an attempt before it
+// counts as back. A device that is gone lets us open it and then fails.
+const settleTime = 8 * time.Second
+
+// healthy is called while the thing is working. It reports true once, when
+// it has stayed up long enough after an outage to say so.
+func (r *retrier) healthy(now time.Time) (restored bool) {
+	if r.down && now.Sub(r.lastTry) >= settleTime {
+		*r = retrier{}
+		return true
 	}
-	if d := a.cfg.Str("air_device"); d != "none" && !a.mix.AirOpen() {
-		if a.mix.OpenAir(d) == nil && a.mix.AirOpen() {
-			a.say("Air output restored.")
-		}
+	return false
+}
+
+// retryOutputs brings back sound devices that have dropped out. Each one is
+// tried after 5 seconds, then 10, 20, 40 and every 60, and is announced once
+// when it goes and once when it is back.
+func (a *App) retryOutputs(now time.Time) {
+	a.retryTT(now)
+	a.retryOut(now, &a.airRetry, "Air output", a.cfg.Str("air_device"), a.mix.AirOpen, a.mix.OpenAir)
+	a.retryOut(now, &a.cueRetry, "Cue output", a.cfg.Str("cue_device"), a.mix.CueOpen, a.mix.OpenCue)
+}
+
+func (a *App) retryOut(now time.Time, r *retrier, name, device string, isOpen func() bool, open func(string) error) {
+	if device == "none" {
+		*r = retrier{}
+		return
 	}
-	if d := a.cfg.Str("cue_device"); d != "none" && !a.mix.CueOpen() {
-		if a.mix.OpenCue(d) == nil && a.mix.CueOpen() {
-			a.say("Cue output restored.")
+	if isOpen() {
+		if r.healthy(now) {
+			a.say("%s restored.", name)
 		}
+		return
 	}
+	if !r.due(now) {
+		return
+	}
+	first := r.tried(now)
+	if err := open(device); err != nil && first {
+		a.alert("%v. Retrying.", err)
+	}
+}
+
+// retryTT reconnects the TeamTalk link. The two private devices are made
+// again first, because a restart of the sound system removes them.
+func (a *App) retryTT(now time.Time) {
+	if !a.ttLinked || a.ttBusy {
+		return
+	}
+	if a.mix.TTHealthy() {
+		if a.ttRetry.healthy(now) {
+			a.say("TeamTalk audio restored.")
+		}
+		return
+	}
+	if a.ttFixing || !a.ttRetry.due(now) {
+		return
+	}
+	if a.ttRetry.tried(now) {
+		a.alert("TeamTalk audio lost. Reconnecting.")
+	}
+	a.ttFixing = true
+	go func() {
+		err := ttCreate()
+		a.post <- func() {
+			a.ttFixing = false
+			if !a.ttLinked {
+				return
+			}
+			if err == nil {
+				err = a.mix.OpenTT()
+			}
+			if err != nil {
+				a.record(fmt.Sprintf("TeamTalk audio could not reconnect: %v.", err))
+			}
+		}
+	}()
 }
 
 // updateArm prepares the next track shortly before it is needed. Working it
 // out fresh each tick means playlist edits take effect by themselves.
 func (a *App) updateArm() {
+	// A track whose length is not known cannot be timed. It plays to its
+	// end, and the end starts the next one.
 	var want *Item
-	if a.automation && a.current != nil && a.next != nil && a.remaining() <= 12 {
+	if a.automation && a.current != nil && a.next != nil &&
+		armable(a.outPoint(a.current.Item.Track)) && a.remaining() <= 12 {
 		want = a.next
 	}
 	if want == a.armed {
@@ -806,6 +1013,10 @@ func (a *App) updateArm() {
 	}
 	a.armed, a.armedV = want, v
 }
+
+// armable reports whether a track's out point can be used to time the next
+// track. ffprobe gives no length for some files, which shows up as zero.
+func armable(outPoint float64) bool { return outPoint > 0 }
 
 func (a *App) checkAlarms(now time.Time) {
 	live := !a.automation || a.micOpen
@@ -851,35 +1062,72 @@ func (a *App) checkAlarms(now time.Time) {
 	}
 }
 
+// lateLimit is how late a scheduled event may still run. Older ones are
+// counted as missed and reported, not run long after their time.
+const lateLimit = 10 * time.Minute
+
 func (a *App) checkSchedule(now time.Time) {
 	stamp := now.Format("2006-01-02 15:04")
-	if stamp == a.lastMinute {
+	if stamp == a.lastMinute && !now.Before(a.schedLast) {
 		return
 	}
-	first := a.lastMinute == ""
 	a.lastMinute = stamp
 	b, err := os.ReadFile(filepath.Join(a.dir, "schedule.txt"))
 	if err != nil {
 		a.rules, a.scheduleText = nil, ""
+		a.schedLast = now
 		return
 	}
 	if text := string(b); text != a.scheduleText {
+		// Keep each rule's memory of what it last ran across an edit.
+		ran := map[string]time.Time{}
+		for _, r := range a.rules {
+			ran[r.Line] = r.lastDue
+		}
 		a.scheduleText = text
 		var errs []string
 		a.rules, errs = parseSchedule(text)
+		for _, r := range a.rules {
+			r.lastDue = ran[r.Line]
+		}
 		for _, e := range errs {
 			a.alert("Schedule file problem, %s.", e)
 		}
 		a.say("Schedule loaded with %d entries.", len(a.rules))
 	}
-	if first {
+	after := a.schedLast
+	a.schedLast = now
+	if after.IsZero() {
 		return // Do not fire a rule just because the program was started.
 	}
-	for _, r := range a.rules {
-		if r.Matches(now) {
-			a.runRule(r)
-		}
+	run, missed := dueRules(a.rules, after, now)
+	for _, r := range run {
+		a.runRule(r)
 	}
+	if missed > 0 {
+		a.alert("%d scheduled events were missed, because the clock jumped or the computer was asleep.", missed)
+	}
+}
+
+// dueRules lists the rules that came due after the last check and up to now,
+// each once however many times it came due. A rule already run for that time
+// is left out, so the clock going back (an adjustment, or the end of summer
+// time) does not run it twice. Rules more than lateLimit overdue are counted
+// in missed.
+func dueRules(rules []*Rule, after, now time.Time) (run []*Rule, missed int) {
+	for _, r := range rules {
+		due, ok := r.LastDue(after, now)
+		if !ok || !due.After(r.lastDue) {
+			continue
+		}
+		r.lastDue = due
+		if now.Sub(due) > lateLimit {
+			missed++
+			continue
+		}
+		run = append(run, r)
+	}
+	return run, missed
 }
 
 func (a *App) runRule(r *Rule) {
@@ -937,7 +1185,7 @@ func (a *App) sayNext() {
 func (a *App) sayStatus() {
 	parts := []string{"Automation " + onOff(a.automation, "on", "off"),
 		"microphone " + onOff(a.micOpen, "open", "closed"),
-		onOff(a.stream != nil, "streaming", "not streaming"),
+		a.streamWord(),
 		onOff(len(a.recorders) > 0, "recording", "not recording")}
 	s := strings.Join(parts, ", ") + "."
 	if a.current != nil {
@@ -949,6 +1197,18 @@ func (a *App) sayStatus() {
 		s += " Next: " + a.next.Track.Name() + "."
 	}
 	a.say("%s", s)
+}
+
+// streamWord says where the stream really is: asked for is not the same as
+// connected.
+func (a *App) streamWord() string {
+	switch {
+	case a.stream == nil:
+		return "not streaming"
+	case a.stream.Running():
+		return "streaming"
+	}
+	return "stream not connected yet"
 }
 
 // upcoming lists tracks after the current one, in play order.
@@ -1030,7 +1290,11 @@ func (a *App) plRow(i int) string {
 	} else if a.next == it {
 		tag = "Next: "
 	}
-	return fmt.Sprintf("%s%s, %s.%s %d of %d.", tag, it.Track.Name(), fmtDur(it.Track.Duration),
+	length := fmtDur(it.Track.Duration)
+	if it.Track.Duration <= 0 {
+		length = "length not known"
+	}
+	return fmt.Sprintf("%s%s, %s.%s %d of %d.", tag, it.Track.Name(), length,
 		a.marksText(it.Track.Path), i+1, len(a.playlist))
 }
 
@@ -1326,7 +1590,7 @@ func (a *App) startScan(announce bool) {
 	}
 	before := a.lib.Count()
 	go func() {
-		n, failed := a.lib.Scan(dirs)
+		n, failed, absent := a.lib.Scan(dirs)
 		a.post <- func() {
 			a.scanning = false
 			if announce || n != before {
@@ -1334,6 +1598,9 @@ func (a *App) startScan(announce bool) {
 			}
 			if failed > 0 {
 				a.say("%d files could not be read.", failed)
+			}
+			for _, d := range absent {
+				a.say("Music folder %s is missing or empty, so its tracks were kept as they were. Is the drive connected?", d)
 			}
 		}
 	}()
@@ -1607,17 +1874,18 @@ func (a *App) optKey(k string) bool {
 			a.setOption(s, v)
 		})
 	default:
-		q := s.Label + ", currently " + a.cfg.Str(s.Key)
-		if s.Kind == KSecret {
-			q = s.Label
-		}
-		a.ask(q+", Enter alone keeps it:", func(v string) {
+		set := func(v string) {
 			if v == "" {
 				a.say("Unchanged.")
 				return
 			}
 			a.setOption(s, v)
-		})
+		}
+		if s.Kind == KSecret {
+			a.askSecret(s.Label+", not shown as you type, Enter alone keeps it:", set)
+		} else {
+			a.ask(s.Label+", currently "+a.cfg.Str(s.Key)+", Enter alone keeps it:", set)
+		}
 	}
 	return true
 }
@@ -1851,9 +2119,14 @@ func (a *App) ttKey(k string) bool {
 
 // --- streaming and recording ---
 
-func (a *App) streamURL() string {
-	u := url.URL{Scheme: "http", User: url.UserPassword(a.cfg.Str("stream_user"), a.cfg.Str("stream_password")),
+// streamURL is where the stream is sent. withLogin puts the username and
+// password in it, which is only used when they cannot go in the private file.
+func (a *App) streamURL(withLogin bool) string {
+	u := url.URL{Scheme: a.streamScheme(),
 		Host: a.cfg.Str("stream_host") + ":" + a.cfg.Str("stream_port"), Path: a.cfg.Str("stream_mount")}
+	if withLogin {
+		u.User = url.UserPassword(a.cfg.Str("stream_user"), a.cfg.Str("stream_password"))
+	}
 	return u.String()
 }
 
@@ -1878,9 +2151,32 @@ func (a *App) saveState() {
 		}
 	}
 	b, _ := json.Marshal(s)
-	writeAtomic(filepath.Join(a.dir, "state.json"), b)
+	err := writeAtomic(filepath.Join(a.dir, "state.json"), b)
+	if err != nil && !a.saveFailed {
+		a.alert("The playlist could not be saved: %v. Is the disk full?", err)
+	}
+	a.saveFailed = err != nil
 	a.stateDirty = false
 	a.stateSaved = time.Now()
+}
+
+// restoredItems rebuilds the playlist from saved paths. A track that cannot
+// be read just now (its drive is not connected yet, say) keeps its place,
+// known only by its file, so that saving again does not forget it.
+func restoredItems(paths []string, tracks []*Track, next int) (items []*Item, nextItem *Item, missing int) {
+	for i, p := range paths {
+		t := tracks[i]
+		if t == nil {
+			t = &Track{Path: p}
+			missing++
+		}
+		it := &Item{t}
+		items = append(items, it)
+		if i == next {
+			nextItem = it
+		}
+	}
+	return items, nextItem, missing
 }
 
 func (a *App) restoreState() {
@@ -1892,28 +2188,25 @@ func (a *App) restoreState() {
 	if json.Unmarshal(b, &s) != nil || len(s.Paths) == 0 {
 		return
 	}
-	nextPath := ""
-	if s.Next >= 0 && s.Next < len(s.Paths) {
-		nextPath = s.Paths[s.Next]
-	}
-	a.resolveAsync(s.Paths, func(ts []*Track, missing int) {
-		for _, t := range ts {
-			it := &Item{t}
-			a.playlist = append(a.playlist, it)
-			if a.next == nil && t.Path == nextPath {
-				a.next = it
+	go func() {
+		tracks := a.lib.ResolveEach(s.Paths)
+		a.post <- func() {
+			items, next, missing := restoredItems(s.Paths, tracks, s.Next)
+			a.playlist = append(a.playlist, items...)
+			if a.next == nil {
+				a.next = next
+			}
+			a.plView.Cursor = min(s.Cursor, max(0, len(a.playlist)-1))
+			msg := fmt.Sprintf("Restored %d tracks from last time.", len(items))
+			if a.next != nil {
+				msg += " Next: " + a.next.Track.Name() + "."
+			}
+			a.say("%s", msg)
+			if missing > 0 {
+				a.say("%d of them cannot be found right now. They keep their place in the playlist. Is the music drive connected?", missing)
 			}
 		}
-		a.plView.Cursor = min(s.Cursor, max(0, len(a.playlist)-1))
-		msg := fmt.Sprintf("Restored %d tracks from last time.", len(ts))
-		if a.next != nil {
-			msg += " Next: " + a.next.Track.Name() + "."
-		}
-		a.say("%s", msg)
-		if missing > 0 {
-			a.say("%d tracks are no longer available.", missing)
-		}
-	})
+	}()
 }
 
 var helpLines = []string{
